@@ -1,0 +1,116 @@
+name: Deploy Museum Hunter Scraper
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  SERVICE_NAME: museum-hunter-scraper
+  SERVICE_LABEL: museum-hunter-scraper
+  COMPOSE_FILE: docker-compose.scraper.yml
+  BACKUP_COMPOSE_FILE: docker-compose.backup.yml
+  SSH_PORT: 2222
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Install SSH key
+        uses: shimataro/ssh-key-action@v2
+        with:
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          known_hosts: ${{ secrets.SSH_KNOWN_HOSTS }}
+
+      - name: Update source code on server
+        run: |
+          ssh -p ${{ env.SSH_PORT }} ${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }} '
+            cd ${{ secrets.DEPLOY_PATH }} && \
+            git pull origin main 
+          '
+
+      - name: Backup Current State
+        run: |
+          ssh -p ${{ env.SSH_PORT }} ${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }} '
+            if [ -f ${{ env.COMPOSE_FILE }} ]; then
+              cp ${{ env.COMPOSE_FILE }} ${{ env.BACKUP_COMPOSE_FILE }}
+              docker inspect $(docker compose -f ${{ env.COMPOSE_FILE }} ps -q) --format="{{.Image}}" > current_image_id.txt || echo "No containers running"
+            else
+              echo "No existing compose file found to backup"
+            fi
+          '
+
+      - name: Deploy with Docker Compose
+        id: deploy
+        run: |
+          ssh -p ${{ env.SSH_PORT }} ${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }} '
+            cd ${{ secrets.DEPLOY_PATH }} && \
+            docker compose -f ${{ env.COMPOSE_FILE }} down || true && \
+            docker compose -f ${{ env.COMPOSE_FILE }} up -d --build
+
+            # Wait for containers to start
+            sleep 5
+
+            # Check if containers are running
+            if [ $(docker compose -f ${{ env.COMPOSE_FILE }} ps -q | wc -l) -eq 0 ]; then
+              echo "No containers are running after deployment"
+              exit 1
+            fi
+          '
+
+      - name: Rollback on Failure
+        if: failure() && steps.deploy.outcome == 'failure'
+        run: |
+          ssh -p ${{ env.SSH_PORT }} ${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }} '
+            echo "Deployment failed, attempting rollback..."
+            
+            cd ${{ secrets.DEPLOY_PATH }} && \
+            docker compose -f ${{ env.COMPOSE_FILE }} down || true
+            
+            if [ -f ${{ env.BACKUP_COMPOSE_FILE }} ]; then
+              echo "Restoring previous version..."
+              cp ${{ env.BACKUP_COMPOSE_FILE }} ${{ env.COMPOSE_FILE }}
+              docker compose -f ${{ env.COMPOSE_FILE }} up -d
+              
+              sleep 5
+              if [ $(docker compose -f ${{ env.COMPOSE_FILE }} ps -q | wc -l) -gt 0 ]; then
+                echo "Rollback successful: Previous version is running"
+              else
+                echo "Rollback failed: Previous version failed to start"
+                exit 1
+              fi
+            else
+              echo "No backup file found. Cannot perform rollback."
+              exit 1
+            fi
+          '
+
+      - name: Cleanup
+        if: always()
+        run: |
+          ssh -p ${{ env.SSH_PORT }} ${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }} '
+            docker system prune -f
+            rm -f ${{ env.BACKUP_COMPOSE_FILE }} current_image_id.txt || true
+          '
+
+      - name: Send Telegram Notification
+        if: always()
+        uses: appleboy/telegram-action@master
+        with:
+          to: ${{ secrets.TELEGRAM_CHAT_ID }}
+          token: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          format: html
+          message: |
+            <b>${{ env.SERVICE_LABEL }}: ${{ job.status }}</b>
+
+            ${{ github.event_name }} event triggered deployment
+            Commit: ${{ github.sha }}
+            Status: ${{ job.status }}
+            ${{ job.status == 'failure' && '⚠️ Rollback was attempted' || '' }}

@@ -1,0 +1,13 @@
+version: '3.8'
+
+services:
+  scraper:
+    build: .
+    container_name: museum-hunter-scraper
+    restart: unless-stopped
+    shm_size: 1gb
+    volumes:
+      - ./logs:/app/logs
+      - /home/ubuntu/workspace/apps/museum-hunter-scraper/logs:/app/logs
+    environment:
+      - TZ=Asia/Seoul
